@@ -1,0 +1,15 @@
+model: meld_g
+channels: 768
+width: 256
+image_size: 384
+history: 8
+lit_threshold: 0.1
+batch_size: 4
+steps: 30000
+learning_rate: 0.0001
+validate_every: 500
+seed: 42
+base_checkpoint: outputs/base/seed_{seed}/best.pt
+train_manifest: data/manifests/train.jsonl
+val_manifest: data/manifests/val.jsonl
+output_dir: outputs/meld_g
