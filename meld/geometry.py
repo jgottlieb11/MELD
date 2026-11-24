@@ -9,19 +9,14 @@ def project_memory(features, depths, poses, intrinsics, target_pose, target_intr
 
     device = features.device
     dtype = depths.dtype
-    yy, xx = torch.meshgrid(
-        torch.arange(side, device=device, dtype=dtype),
-        torch.arange(side, device=device, dtype=dtype),
-        indexing="ij",
-    )
+    stride = image_size / side
+    centres = (torch.arange(side, device=device, dtype=dtype) + 0.5) * stride - 0.5
+    yy, xx = torch.meshgrid(centres, centres, indexing="ij")
     pixels = torch.stack([xx.flatten(), yy.flatten(), torch.ones(count, device=device, dtype=dtype)])
     total = batch_size * history
 
-    src_k = intrinsics.reshape(total, 3, 3).clone()
-    dst_k = target_intrinsics[:, None].expand(-1, history, -1, -1).reshape(total, 3, 3).clone()
-    scale = side / image_size
-    src_k[:, :2] *= scale
-    dst_k[:, :2] *= scale
+    src_k = intrinsics.reshape(total, 3, 3)
+    dst_k = target_intrinsics[:, None].expand(-1, history, -1, -1).reshape(total, 3, 3)
 
     rays = torch.bmm(torch.linalg.inv(src_k), pixels.unsqueeze(0).expand(total, -1, -1))
     points_camera = rays * depths.reshape(total, 1, count)
@@ -32,8 +27,8 @@ def project_memory(features, depths, poses, intrinsics, target_pose, target_intr
     projected_camera = torch.bmm(dst_inverse[:, :3, :3], points_world) + dst_inverse[:, :3, 3:4]
     z = projected_camera[:, 2]
     projected = torch.bmm(dst_k, projected_camera)
-    u = (projected[:, 0] / z.clamp_min(1e-6)).round().long()
-    v = (projected[:, 1] / z.clamp_min(1e-6)).round().long()
+    u = torch.floor((projected[:, 0] / z.clamp_min(1e-6) + 0.5) / stride).long()
+    v = torch.floor((projected[:, 1] / z.clamp_min(1e-6) + 0.5) / stride).long()
 
     valid = (
         (z > 0.01)
