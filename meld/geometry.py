@@ -63,3 +63,34 @@ def project_memory(features, depths, poses, intrinsics, target_pose, target_intr
         confidence[b, occupied] = 1
 
     return output, confidence
+
+
+def reproject_depth(depths, keep, poses, intrinsics, target_pose, target_intrinsics):
+    frames, height, width = depths.shape
+    device, dtype = depths.device, depths.dtype
+    v, u = torch.meshgrid(
+        torch.arange(height, device=device, dtype=dtype), torch.arange(width, device=device, dtype=dtype), indexing="ij"
+    )
+    pixels = torch.stack([u.flatten(), v.flatten(), torch.ones_like(u).flatten()])
+    rays = torch.linalg.inv(intrinsics) @ pixels
+    points = rays * depths.reshape(frames, 1, -1)
+    relative = torch.linalg.inv(target_pose) @ poses
+    moved = relative[:, :3, :3] @ points + relative[:, :3, 3:4]
+    z = moved[:, 2]
+    projected = target_intrinsics @ moved
+    pu = torch.round(projected[:, 0] / z.clamp_min(1e-6)).long()
+    pv = torch.round(projected[:, 1] / z.clamp_min(1e-6)).long()
+    inside = (
+        keep.reshape(frames, -1)
+        & torch.isfinite(z)
+        & (z > 0.01)
+        & (pu >= 0)
+        & (pu < width)
+        & (pv >= 0)
+        & (pv < height)
+    )
+    frame = torch.arange(frames, device=device)[:, None].expand_as(pu)
+    index = (frame * height * width + pv * width + pu)[inside]
+    output = torch.full((frames * height * width,), float("inf"), device=device, dtype=dtype)
+    output.scatter_reduce_(0, index, z[inside], reduce="amin", include_self=True)
+    return output.reshape(frames, height, width)

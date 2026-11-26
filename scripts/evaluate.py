@@ -1,22 +1,99 @@
 import argparse
 import json
+import time
 from pathlib import Path
 
 import torch
-from torch.utils.data import DataLoader
+import yaml
+from torch.utils.data import DataLoader, Dataset
 
 from meld.models import build_model
-from scripts.train import dataset, move, predict
+from meld.visibility import visibility_labels
+from scripts.train import dataset, move, parameter_counts, predict
+
+MEMORY_MODES = ("normal", "shuffled", "off")
+
+
+def terrain(item):
+    return item.get("terrain", item["sequence_id"])
+
+
+class MemoryControl(Dataset):
+    """normal, shuffled (history features from a window of another terrain) or off (current frame only).
+    With labels=True, also adds seen-before / never-seen labels for current shadow pixels from the true history."""
+
+    def __init__(self, data, mode="normal", labels=False, tolerance=0.05):
+        if mode not in MEMORY_MODES:
+            raise ValueError(mode)
+        self.data = data
+        self.mode = mode
+        self.labels = labels
+        self.tolerance = tolerance
+
+    def __len__(self):
+        return len(self.data)
+
+    def donor(self, index):
+        windows = self.data.windows
+        own = terrain(windows[index][-1])
+        start = (index + len(windows) // 2) % len(windows)
+        for step in range(len(windows)):
+            candidate = (start + step) % len(windows)
+            if terrain(windows[candidate][-1]) != own:
+                return candidate
+        return start
+
+    def add_labels(self, sample, index):
+        window = self.data.windows[index]
+        maps = [self.data.depth_maps(item) for item in window[:-1]]
+        poses, intrinsics = self.data.cameras(window)
+        sample["seen"], sample["occluded"] = visibility_labels(
+            torch.stack([m[0] for m in maps]), torch.stack([m[1] for m in maps]), torch.stack([m[2] for m in maps]),
+            poses, intrinsics, sample["depth"], sample["valid"], sample["shadow"], self.tolerance,
+        )
+
+    def __getitem__(self, index):
+        sample = self.data[index]
+        if self.labels and len(self.data.windows[index]) > 1:
+            self.add_labels(sample, index)
+        if self.mode == "off" or sample["features"].shape[0] < 2:
+            if self.mode == "off":
+                for key in ("features", "rgb", "poses", "intrinsics"):
+                    sample[key] = sample[key][-1:]
+            return sample
+        if self.mode == "shuffled":
+            window = self.data.windows[self.donor(index)]
+            history = torch.stack([self.data.load_features(item["features"]) for item in window[:-1]])
+            sample["features"] = torch.cat([history, sample["features"][-1:]])
+        return sample
 
 
 @torch.no_grad()
 def evaluate(model, loader, device):
-    totals = {name: {"relative": 0.0, "square": 0.0, "delta1": 0, "pixels": 0} for name in ("overall", "shadow")}
+    device = torch.device(device)
+    groups = ("overall", "shadow", "lit", "shadow_seen", "shadow_never")
+    totals = {name: {"relative": 0.0, "square": 0.0, "delta1": 0, "pixels": 0} for name in groups}
+    occluded = 0
+    model_seconds = 0.0
+    windows = 0
     for batch in loader:
         batch = move(batch, device)
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        tick = time.time()
         pred = predict(model, batch)
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        model_seconds += time.time() - tick
+        windows += pred.shape[0]
         target = batch["depth"]
-        for name, mask in (("overall", batch["valid"]), ("shadow", batch["valid"] & batch["shadow"])):
+        valid, shadow = batch["valid"], batch["valid"] & batch["shadow"]
+        masks = {"overall": valid, "shadow": shadow, "lit": valid & ~batch["shadow"]}
+        if "seen" in batch:
+            masks["shadow_seen"] = batch["seen"]
+            masks["shadow_never"] = shadow & ~batch["seen"]
+            occluded += int(batch["occluded"].sum())
+        for name, mask in masks.items():
             if not mask.any():
                 continue
             p = pred[mask].clamp_min(1e-3)
@@ -37,6 +114,13 @@ def evaluate(model, loader, device):
             "delta1": total["delta1"] / n if n else None,
             "pixels": n,
         }
+    shadow_pixels = totals["shadow"]["pixels"]
+    if totals["shadow_seen"]["pixels"] or totals["shadow_never"]["pixels"]:
+        results["labels"] = {
+            "seen_share_of_shadow": totals["shadow_seen"]["pixels"] / max(shadow_pixels, 1),
+            "occluded_share_of_shadow": occluded / max(shadow_pixels, 1),
+        }
+    results["model_ms_per_window"] = 1000 * model_seconds / max(windows, 1)
     return results
 
 
@@ -80,18 +164,45 @@ def main():
     parser.add_argument("--output")
     parser.add_argument("--figure", help="PNG of RGB, ground truth and prediction for a few windows")
     parser.add_argument("--figure-windows", type=int, default=3)
+    parser.add_argument("--memory", choices=MEMORY_MODES, default="normal")
+    parser.add_argument("--history-source", choices=("previous", "other_sun"),
+                        help="override which frames form the history (and so which current frames are scored)")
+    parser.add_argument("--history-from", help="take history_source and cross_light limits from this config")
+    parser.add_argument("--as-swap", action="store_true", help="score a Base checkpoint as the no-training history swap")
+    parser.add_argument("--no-labels", action="store_true", help="skip the seen-before / never-seen shadow labels")
+    parser.add_argument("--label-tolerance", type=float, default=0.05,
+                        help="relative depth agreement for a history point to count as the same surface")
     args = parser.parse_args()
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-    config = checkpoint["config"]
+    config = dict(checkpoint["config"])
+    if args.history_source:
+        config["history_source"] = args.history_source
+    if args.history_from:
+        other = yaml.safe_load(Path(args.history_from).read_text())
+        for key in ("history", "history_spacing", "history_source", "cross_light"):
+            if key in other:
+                config[key] = other[key]
+    if args.as_swap:
+        config["model"] = "swap"
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = build_model(config).to(device)
     model.load_state_dict(checkpoint["model"])
     model.eval()
-    data = dataset(config, args.manifest)
+    data = MemoryControl(dataset(config, args.manifest), args.memory, labels=not args.no_labels, tolerance=args.label_tolerance)
     loader = DataLoader(data, batch_size=config["batch_size"], num_workers=config.get("num_workers", 2))
     results = evaluate(model, loader, device)
+    results["model"] = config["model"]
+    results["memory"] = args.memory
+    results["history_source"] = config.get("history_source", "previous")
+    results["seed"] = checkpoint.get("seed")
+    results["parameters"] = checkpoint.get("parameters") or parameter_counts(model)
     results["checkpoint_step"] = checkpoint["step"]
+    results["batch_size"] = config["batch_size"]
+    results["checkpoint_examples"] = checkpoint["step"] * config["batch_size"]
+    results["budget_steps"] = config["steps"]
+    results["budget_examples"] = config["steps"] * config["batch_size"]
     results["windows"] = len(data)
+    results["label_tolerance"] = None if args.no_labels else args.label_tolerance
     results["max_depth_m"] = config.get("max_depth", 15.0)
     print(json.dumps(results, indent=2))
     if args.output:

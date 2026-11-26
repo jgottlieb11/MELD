@@ -1,12 +1,13 @@
 import argparse
 import json
 import random
+import time
 from pathlib import Path
 
 import numpy as np
 import torch
 import yaml
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 from tqdm import trange
 
 from meld.data import SequenceDataset
@@ -30,7 +31,18 @@ def dataset(config, manifest):
         config["image_size"],
         max_depth=config.get("max_depth", 15.0),
         current_only=config["model"] == "base",
+        history_rgb=config["model"] in ("meld_g", "swap"),
+        spacing=config.get("history_spacing", 1),
+        history_source=config.get("history_source", "previous"),
+        cross_light=config.get("cross_light"),
     )
+
+
+def parameter_counts(model):
+    total = sum(p.numel() for p in model.parameters())
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    head = sum(p.numel() for p in model.head.parameters())
+    return {"total": total, "trainable": trainable, "head": head, "memory": total - head}
 
 
 def move(batch, device):
@@ -38,7 +50,7 @@ def move(batch, device):
 
 
 @torch.no_grad()
-def validate(model, loader, device, shadow_weight=2.0):
+def validate(model, loader, device, shadow_weight=1.0):
     model.eval()
     error = 0.0
     pixels = 0
@@ -76,8 +88,10 @@ def main():
     val_data = dataset(config, config["val_manifest"])
     workers = config.get("num_workers", 2)
     train_loader = DataLoader(train_data, batch_size=config["batch_size"], shuffle=True, num_workers=workers)
-    val_loader = DataLoader(val_data, batch_size=config["batch_size"], num_workers=workers)
-    print(f"{len(train_data)} training and {len(val_data)} validation windows", flush=True)
+    stride = config.get("val_stride", 1)
+    val_subset = Subset(val_data, range(0, len(val_data), stride)) if stride > 1 else val_data
+    val_loader = DataLoader(val_subset, batch_size=config["batch_size"], num_workers=workers)
+    print(f"{len(train_data)} training and {len(val_data)} validation windows ({len(val_subset)} used during training)", flush=True)
     model = build_model(config).to(device)
 
     if config.get("base_checkpoint"):
@@ -91,10 +105,23 @@ def main():
                 f"unexpected {result.unexpected_keys}"
             )
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=config["learning_rate"])
+    if config.get("freeze_head"):
+        model.head.requires_grad_(False)
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable, lr=config["learning_rate"])
     output = Path(config["output_dir"]) / f"seed_{seed}"
     output.mkdir(parents=True, exist_ok=True)
+    (output / "history.jsonl").unlink(missing_ok=True)
+    counts = parameter_counts(model)
+    print("parameters", counts, flush=True)
+    started = time.time()
+    train_seconds = 0.0
     best = float("inf")
+    if config.get("base_checkpoint"):
+        start = {"step": 0, "examples": 0, "val_silog": validate(model, val_loader, device, config.get("shadow_weight", 1.0))}
+        with (output / "history.jsonl").open("a") as handle:
+            handle.write(json.dumps(start) + "\n")
+        print(start, flush=True)
     iterator = iter(train_loader)
 
     for step in trange(1, steps + 1, desc=config["model"]):
@@ -104,19 +131,30 @@ def main():
             iterator = iter(train_loader)
             batch = next(iterator)
 
+        tick = time.time()
         batch = move(batch, device)
         optimizer.zero_grad(set_to_none=True)
         prediction = predict(model, batch)
-        loss = silog(prediction, batch["depth"], batch["valid"], batch["shadow"], config.get("shadow_weight", 2.0))
+        loss = silog(prediction, batch["depth"], batch["valid"], batch["shadow"], config.get("shadow_weight", 1.0))
         loss.backward()
         optimizer.step()
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        train_seconds += time.time() - tick
 
         if step % config["validate_every"] == 0 or step == steps:
-            score = validate(model, val_loader, device, config.get("shadow_weight", 2.0))
-            record = {"step": step, "train_silog": loss.item(), "val_silog": score}
+            score = validate(model, val_loader, device, config.get("shadow_weight", 1.0))
+            record = {
+                "step": step,
+                "examples": step * config["batch_size"],
+                "train_silog": loss.item(),
+                "val_silog": score,
+                "elapsed_s": round(time.time() - started, 1),
+                "train_step_s": round(train_seconds / step, 4),
+            }
             with (output / "history.jsonl").open("a") as handle:
                 handle.write(json.dumps(record) + "\n")
-            checkpoint = {"model": model.state_dict(), "config": config, "step": step, "seed": seed}
+            checkpoint = {"model": model.state_dict(), "config": config, "step": step, "seed": seed, "parameters": counts}
             torch.save(checkpoint, output / "last.pt")
             if score < best:
                 best = score

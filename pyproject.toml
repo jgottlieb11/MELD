@@ -9,7 +9,6 @@ requires-python = ">=3.10"
 dependencies = ["torch>=2.3", "numpy>=1.26", "Pillow>=10", "PyYAML>=6", "tqdm>=4.66"]
 
 [project.optional-dependencies]
-test = ["pytest>=8"]
 features = ["transformers>=5", "safetensors", "huggingface_hub"]
 plots = ["matplotlib>=3.8"]
 

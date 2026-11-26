@@ -11,3 +11,5 @@ outputs/
 *.ckpt
 *.safetensors
 .env
+._*
+.DS_Store

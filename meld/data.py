@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -84,11 +85,81 @@ def validate_entry(entry, where="entry"):
         raise ValueError(f"{where}: depth_scale must be positive")
 
 
+def sun_vector(sun):
+    elevation, azimuth = np.radians(sun["elevation_deg"]), np.radians(sun["azimuth_deg"])
+    return np.array([np.cos(elevation) * np.cos(azimuth), np.cos(elevation) * np.sin(azimuth), np.sin(elevation)])
+
+
+def capture_order(entry):
+    """(drive, frame) within a terrain."""
+    match = re.search(r"_d(\d+)", entry["sequence_id"])
+    return (int(match[1]) if match else 0, entry["frame_index"])
+
+
+HISTORY_ORDERS = ("fixed", "either", "any")
+
+
+def earlier(candidate, target, order):
+    """fixed: drive 0 is the earlier visit; either: the other drive is the earlier visit; any: no time limit.
+    Within a drive, only earlier frames count unless order is any."""
+    if order == "any":
+        return True
+    if order == "either" and candidate[0] != target[0]:
+        return True
+    if order not in HISTORY_ORDERS:
+        raise ValueError(f"unknown order {order!r}")
+    return candidate < target
+
+
+def cross_light_windows(entries, targets, history, max_distance=2.0, max_heading=30.0, min_sun_change=5.0,
+                        order="fixed", sun=None):
+    """For each target, up to `history` nearest frames of the same terrain under a different sun, farthest first.
+    sun="higher"/"lower" keeps only frames taken with the sun higher/lower in the sky than the target's."""
+    if sun not in (None, "higher", "lower"):
+        raise ValueError(f"unknown sun filter {sun!r}")
+    by_terrain = {}
+    for entry in entries:
+        by_terrain.setdefault(entry["terrain"], []).append(entry)
+    arrays = {}
+    for terrain, pool in by_terrain.items():
+        poses = np.array([e["pose"] for e in pool], dtype=np.float64)
+        arrays[terrain] = (poses[:, :3, 3], poses[:, :3, 2], np.array([sun_vector(e["sun"]) for e in pool]),
+                           np.array([e["sun"]["elevation_deg"] for e in pool]), [capture_order(e) for e in pool])
+    windows, stats = {}, []
+    for target in targets:
+        pool = by_terrain[target["terrain"]]
+        positions, forwards, suns, elevations, captured = arrays[target["terrain"]]
+        pose = np.asarray(target["pose"])
+        distance = np.linalg.norm(positions - pose[:3, 3], axis=1)
+        heading = np.degrees(np.arccos(np.clip(forwards @ pose[:3, 2], -1, 1)))
+        sun_change = np.degrees(np.arccos(np.clip(suns @ sun_vector(target["sun"]), -1, 1)))
+        rise = elevations - target["sun"]["elevation_deg"]
+        keep = (distance < max_distance) & (heading < max_heading) & (sun_change >= min_sun_change)
+        if sun == "higher":
+            keep &= rise > 0
+        elif sun == "lower":
+            keep &= rise < 0
+        when = capture_order(target)
+        keep &= np.array([earlier(c, when, order) for c in captured])
+        keep = np.flatnonzero(keep)
+        if not len(keep):
+            continue
+        nearest = keep[np.argsort(distance[keep])][:history][::-1]
+        windows[(target["sequence_id"], target["frame_index"])] = [pool[i] for i in nearest] + [target]
+        stats.append((len(nearest), float(np.median(distance[nearest])), float(np.median(sun_change[nearest])),
+                      float(np.median(rise[nearest]))))
+    return windows, stats
+
+
 class SequenceDataset(Dataset):
 
-    def __init__(self, manifest, history=8, image_size=384, max_depth=15.0, current_only=False):
+    def __init__(
+        self, manifest, history=8, image_size=384, max_depth=15.0, current_only=False, history_rgb=True, spacing=1,
+        history_source="previous", cross_light=None
+    ):
         self.manifest = Path(manifest).resolve()
         self.current_only = current_only
+        self.history_rgb = history_rgb
         self.root = Path.cwd()
         self.image_size = image_size
         self.max_depth = max_depth
@@ -108,14 +179,25 @@ class SequenceDataset(Dataset):
             indices = [item["frame_index"] for item in items]
             if len(set(indices)) != len(indices):
                 raise ValueError(f"{manifest}: duplicate frame_index in sequence {sequence_id!r}")
-            for index in range(history, len(items)):
-                window = items[index - history:index + 1]
-                indices = [item["frame_index"] for item in window]
-                if all(b - a == 1 for a, b in zip(indices, indices[1:])):
-                    self.windows.append(window)
+            by_index = {item["frame_index"]: item for item in items}
+            for item in items:
+                wanted = [item["frame_index"] - (history - k) * spacing for k in range(history + 1)]
+                if all(index in by_index for index in wanted):
+                    self.windows.append([by_index[index] for index in wanted])
 
         if not self.windows:
             raise ValueError(f"No continuous windows found in {manifest}")
+        if history_source == "other_sun":
+            entries = [entry for items in sequences.values() for entry in items]
+            if not all(entry.get("sun") and "terrain" in entry for entry in entries):
+                raise ValueError(f"{manifest}: other_sun history needs sun and terrain fields")
+            found, self.cross_light_stats = cross_light_windows(entries, entries, history, **(cross_light or {}))
+            # pad short histories by repeating the farthest frame so batches stack
+            self.windows = [[window[0]] * (history + 1 - len(window)) + window for window in found.values()]
+            if not self.windows:
+                raise ValueError(f"No other-sun history found in {manifest}")
+        elif history_source != "previous":
+            raise ValueError(f"unknown history_source {history_source!r}")
 
     def __len__(self):
         return len(self.windows)
@@ -136,10 +218,20 @@ class SequenceDataset(Dataset):
             value = value.flatten(0, 1)
         return value.float()
 
-    def __getitem__(self, index):
-        window = self.windows[index][-1:] if self.current_only else self.windows[index]
-        features = torch.stack([self.load_features(item["features"]) for item in window])
-        rgb = torch.stack([image_tensor(self.path(item["rgb"]), self.image_size) for item in window])
+    def depth_maps(self, item):
+        depth = depth_tensor(self.path(item["depth"]), self.image_size, item.get("depth_scale", 1.0))
+        valid = torch.isfinite(depth) & (depth > 0.01) & (depth <= self.max_depth)
+        invalid_value = item.get("invalid_depth_value")
+        if invalid_value is not None:
+            invalid = depth_tensor(self.path(item["depth"]), self.image_size)
+            valid &= invalid != invalid_value
+        if item.get("shadow"):
+            shadow = depth_tensor(self.path(item["shadow"]), self.image_size) > 0
+        else:
+            shadow = torch.zeros_like(valid)
+        return depth, valid, shadow
+
+    def cameras(self, window):
         poses = torch.tensor([item["pose"] for item in window], dtype=torch.float32)
         camera_matrices = []
         for item in window:
@@ -150,21 +242,16 @@ class SequenceDataset(Dataset):
                 with Image.open(self.path(item["rgb"])) as image:
                     width, height = image.size
             camera_matrices.append(scale_intrinsics(matrix, width, height, self.image_size))
-        intrinsics = torch.stack(camera_matrices)
+        return poses, torch.stack(camera_matrices)
 
-        target = window[-1]
-        depth = depth_tensor(self.path(target["depth"]), self.image_size, target.get("depth_scale", 1.0))
-        valid = torch.isfinite(depth) & (depth > 0.01) & (depth <= self.max_depth)
-        invalid_value = target.get("invalid_depth_value")
-        if invalid_value is not None:
-            invalid = depth_tensor(self.path(target["depth"]), self.image_size)
-            valid &= invalid != invalid_value
+    def __getitem__(self, index):
+        window = self.windows[index][-1:] if self.current_only else self.windows[index]
+        features = torch.stack([self.load_features(item["features"]) for item in window])
+        rgb_items = window if self.history_rgb else window[-1:]
+        rgb = torch.stack([image_tensor(self.path(item["rgb"]), self.image_size) for item in rgb_items])
+        poses, intrinsics = self.cameras(window)
 
-        if target.get("shadow"):
-            shadow = depth_tensor(self.path(target["shadow"]), self.image_size) > 0
-        else:
-            shadow = torch.zeros_like(valid)
-
+        depth, valid, shadow = self.depth_maps(window[-1])
         return {
             "features": features,
             "rgb": rgb,

@@ -13,7 +13,7 @@ def main(argv=None):
     parser.add_argument("--work", required=True, type=Path, help="local folder for the extracted drives")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--train", nargs="+", required=True, help="world ids, e.g. s000000_w0000")
-    parser.add_argument("--val", nargs="+", required=True)
+    parser.add_argument("--val", nargs="*", default=[])
     parser.add_argument("--image-size", type=int, default=384)
     args = parser.parse_args(argv)
 
@@ -49,6 +49,8 @@ def main(argv=None):
 
     output.mkdir(parents=True, exist_ok=True)
     for split, records in splits.items():
+        if not records:
+            continue
         with (output / f"{split}.jsonl").open("w") as handle:
             for record in records:
                 handle.write(json.dumps(record) + "\n")

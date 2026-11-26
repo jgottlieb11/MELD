@@ -6,13 +6,21 @@ history: 8
 lit_threshold: 0.1
 max_depth: 30.0
 shadow_weight: 1.0
-batch_size: 4
+batch_size: 8
 num_workers: 2
 steps: 2000
 learning_rate: 0.0001
-validate_every: 250
+validate_every: 100
+val_stride: 4
+freeze_head: true
 seed: 42
 base_checkpoint: outputs/base_omnilrs_pilot/seed_{seed}/best.pt
-train_manifest: data/omnilrs_pilot/train.jsonl
+train_manifest: data/omnilrs_memory_big/train.jsonl
 val_manifest: data/omnilrs_pilot/val.jsonl
-output_dir: outputs/meld_g_omnilrs_pilot
+output_dir: outputs/meld_g_omnilrs_either_big
+history_source: other_sun
+cross_light:
+  max_distance: 2.0
+  max_heading: 30.0
+  min_sun_change: 5.0
+  order: either
