@@ -185,7 +185,7 @@ class SequenceDataset(Dataset):
                 if all(index in by_index for index in wanted):
                     self.windows.append([by_index[index] for index in wanted])
 
-        if not self.windows:
+        if not self.windows and history_source == "previous":
             raise ValueError(f"No continuous windows found in {manifest}")
         if history_source == "other_sun":
             entries = [entry for items in sequences.values() for entry in items]

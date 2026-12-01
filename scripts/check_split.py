@@ -40,6 +40,7 @@ def main():
     parser.add_argument("--train", required=True)
     parser.add_argument("--val", required=True)
     parser.add_argument("--memory", help="manifest the memory modules train on, must not overlap train or val")
+    parser.add_argument("--test", help="reserved test manifest, must not overlap any other split")
     parser.add_argument("--history", type=int, default=8)
     parser.add_argument("--drives", type=int, default=2)
     parser.add_argument("--expect-val-windows", type=int)
@@ -47,7 +48,8 @@ def main():
 
     problems = []
     splits = {}
-    manifests = [("train", args.train), ("val", args.val)] + ([("memory", args.memory)] if args.memory else [])
+    manifests = [("train", args.train), ("val", args.val), ("memory", args.memory), ("test", args.test)]
+    manifests = [(name, path) for name, path in manifests if path]
     for name, manifest in manifests:
         terrains, windows = describe(manifest, args.history)
         splits[name] = terrains

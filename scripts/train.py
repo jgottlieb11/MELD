@@ -84,6 +84,9 @@ def main():
     torch.manual_seed(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+    for key in ("train_manifest", "val_manifest"):
+        if Path(config[key]).name == "test.jsonl":
+            raise SystemExit(f"{key} is the reserved test split: {config[key]}")
     train_data = dataset(config, config["train_manifest"])
     val_data = dataset(config, config["val_manifest"])
     workers = config.get("num_workers", 2)

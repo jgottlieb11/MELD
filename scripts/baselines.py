@@ -6,7 +6,7 @@ import yaml
 from torch.utils.data import DataLoader
 
 from meld.baselines import FlatGround, MeanDepth, fit
-from scripts.evaluate import evaluate
+from scripts.evaluate import MemoryControl, evaluate
 from scripts.train import dataset
 
 
@@ -21,7 +21,7 @@ def main(argv=None):
     workers = config.get("num_workers", 2)
     size = config["image_size"]
     train = DataLoader(dataset(config, config["train_manifest"]), batch_size=config["batch_size"], shuffle=True, num_workers=workers)
-    val = DataLoader(dataset(config, config["val_manifest"]), batch_size=config["batch_size"], num_workers=workers)
+    val = DataLoader(MemoryControl(dataset(config, config["val_manifest"])), batch_size=config["batch_size"], num_workers=workers)
     height, depth_map = fit(train, size, args.fit_batches)
     print(f"fitted camera height above ground: {height:.3f} m")
     results = {"camera_height_m": height}

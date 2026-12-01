@@ -54,6 +54,7 @@ class MemoryControl(Dataset):
 
     def __getitem__(self, index):
         sample = self.data[index]
+        sample["index"] = torch.tensor(index)
         if self.labels and len(self.data.windows[index]) > 1:
             self.add_labels(sample, index)
         if self.mode == "off" or sample["features"].shape[0] < 2:
@@ -68,11 +69,42 @@ class MemoryControl(Dataset):
         return sample
 
 
+GROUPS = ("overall", "shadow", "lit", "shadow_seen", "shadow_never")
+SCALED = ("overall", "shadow", "lit")
+
+
+def accumulate(store, name, pred, target):
+    p, t = pred.clamp_min(1e-3), target.clamp_min(1e-3)
+    error = p - t
+    ratio = torch.maximum(p / t, t / p)
+    total = store.setdefault(name, {"relative": 0.0, "square": 0.0, "delta1": 0, "pixels": 0})
+    total["relative"] += (error.abs() / t).sum().item()
+    total["square"] += error.square().sum().item()
+    total["delta1"] += (ratio < 1.25).sum().item()
+    total["pixels"] += t.numel()
+
+
+def summarize(total):
+    n = total["pixels"]
+    return {
+        "absrel": total["relative"] / n if n else None,
+        "rmse": (total["square"] / n) ** 0.5 if n else None,
+        "delta1": total["delta1"] / n if n else None,
+        "pixels": n,
+    }
+
+
+MIN_SCALE_PIXELS = 500  # skip median scaling on near-empty depth maps
+
+
 @torch.no_grad()
-def evaluate(model, loader, device):
+def evaluate(model, loader, device, reference_focal=None):
+    """Pixel-pooled metrics per subset, the same after per-image median scaling (*_scaled), and raw per-terrain
+    totals for bootstrap intervals. reference_focal (fx of the training camera at the model resolution) rescales
+    predictions by fx / reference_focal for cameras with a different field of view."""
     device = torch.device(device)
-    groups = ("overall", "shadow", "lit", "shadow_seen", "shadow_never")
-    totals = {name: {"relative": 0.0, "square": 0.0, "delta1": 0, "pixels": 0} for name in groups}
+    windows_of = loader.dataset.data.windows
+    totals, per_terrain = {}, {}
     occluded = 0
     model_seconds = 0.0
     windows = 0
@@ -86,41 +118,38 @@ def evaluate(model, loader, device):
             torch.cuda.synchronize()
         model_seconds += time.time() - tick
         windows += pred.shape[0]
-        target = batch["depth"]
-        valid, shadow = batch["valid"], batch["valid"] & batch["shadow"]
-        masks = {"overall": valid, "shadow": shadow, "lit": valid & ~batch["shadow"]}
+        if reference_focal:
+            pred = pred * (batch["intrinsics"][:, -1, 0, 0] / reference_focal)[:, None, None]
         if "seen" in batch:
-            masks["shadow_seen"] = batch["seen"]
-            masks["shadow_never"] = shadow & ~batch["seen"]
             occluded += int(batch["occluded"].sum())
-        for name, mask in masks.items():
-            if not mask.any():
+        for b in range(pred.shape[0]):
+            valid, dark = batch["valid"][b], batch["shadow"][b]
+            if not valid.any():
                 continue
-            p = pred[mask].clamp_min(1e-3)
-            t = target[mask].clamp_min(1e-3)
-            error = p - t
-            ratio = torch.maximum(p / t, t / p)
-            totals[name]["relative"] += (error.abs() / t).sum().item()
-            totals[name]["square"] += error.square().sum().item()
-            totals[name]["delta1"] += (ratio < 1.25).sum().item()
-            totals[name]["pixels"] += t.numel()
+            masks = {"overall": valid, "shadow": valid & dark, "lit": valid & ~dark}
+            if "seen" in batch:
+                masks["shadow_seen"] = batch["seen"][b]
+                masks["shadow_never"] = valid & dark & ~batch["seen"][b]
+            p, t = pred[b], batch["depth"][b]
+            scaled = p * (t[valid].median() / p[valid].median().clamp_min(1e-3))
+            terrain_totals = per_terrain.setdefault(terrain(windows_of[int(batch["index"][b])][-1]), {})
+            for name, mask in masks.items():
+                if not mask.any():
+                    continue
+                for store in (totals, terrain_totals):
+                    accumulate(store, name, p[mask], t[mask])
+                    if name in SCALED and int(valid.sum()) >= MIN_SCALE_PIXELS:
+                        accumulate(store, f"{name}_scaled", scaled[mask], t[mask])
 
-    results = {}
-    for name, total in totals.items():
-        n = total["pixels"]
-        results[name] = {
-            "absrel": total["relative"] / n if n else None,
-            "rmse": (total["square"] / n) ** 0.5 if n else None,
-            "delta1": total["delta1"] / n if n else None,
-            "pixels": n,
-        }
-    shadow_pixels = totals["shadow"]["pixels"]
-    if totals["shadow_seen"]["pixels"] or totals["shadow_never"]["pixels"]:
+    results = {name: summarize(totals.get(name, {"pixels": 0})) for name in GROUPS + tuple(f"{g}_scaled" for g in SCALED)}
+    shadow_pixels = results["shadow"]["pixels"]
+    if results["shadow_seen"]["pixels"] or results["shadow_never"]["pixels"]:
         results["labels"] = {
-            "seen_share_of_shadow": totals["shadow_seen"]["pixels"] / max(shadow_pixels, 1),
+            "seen_share_of_shadow": results["shadow_seen"]["pixels"] / max(shadow_pixels, 1),
             "occluded_share_of_shadow": occluded / max(shadow_pixels, 1),
         }
     results["model_ms_per_window"] = 1000 * model_seconds / max(windows, 1)
+    results["per_terrain"] = per_terrain
     return results
 
 
@@ -167,14 +196,18 @@ def main():
     parser.add_argument("--memory", choices=MEMORY_MODES, default="normal")
     parser.add_argument("--history-source", choices=("previous", "other_sun"),
                         help="override which frames form the history (and so which current frames are scored)")
-    parser.add_argument("--history-from", help="take history_source and cross_light limits from this config")
+    parser.add_argument("--history-from", help="take history_source, cross_light limits and label_tolerance from this config")
     parser.add_argument("--as-swap", action="store_true", help="score a Base checkpoint as the no-training history swap")
+    parser.add_argument("--history", type=int, help="override the number of history frames (0 for single images)")
+    parser.add_argument("--reference-focal", type=float,
+                        help="fx of the training camera at the model resolution; rescales depth for other cameras")
     parser.add_argument("--no-labels", action="store_true", help="skip the seen-before / never-seen shadow labels")
-    parser.add_argument("--label-tolerance", type=float, default=0.05,
+    parser.add_argument("--label-tolerance", type=float,
                         help="relative depth agreement for a history point to count as the same surface")
     args = parser.parse_args()
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     config = dict(checkpoint["config"])
+    tolerance = 0.05
     if args.history_source:
         config["history_source"] = args.history_source
     if args.history_from:
@@ -182,15 +215,22 @@ def main():
         for key in ("history", "history_spacing", "history_source", "cross_light"):
             if key in other:
                 config[key] = other[key]
+        tolerance = other.get("label_tolerance", tolerance)
+    if args.label_tolerance is not None:
+        tolerance = args.label_tolerance
+    if args.history is not None:
+        config["history"] = args.history
+        if args.history == 0:
+            config["history_source"] = "previous"
     if args.as_swap:
         config["model"] = "swap"
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = build_model(config).to(device)
     model.load_state_dict(checkpoint["model"])
     model.eval()
-    data = MemoryControl(dataset(config, args.manifest), args.memory, labels=not args.no_labels, tolerance=args.label_tolerance)
+    data = MemoryControl(dataset(config, args.manifest), args.memory, labels=not args.no_labels, tolerance=tolerance)
     loader = DataLoader(data, batch_size=config["batch_size"], num_workers=config.get("num_workers", 2))
-    results = evaluate(model, loader, device)
+    results = evaluate(model, loader, device, args.reference_focal)
     results["model"] = config["model"]
     results["memory"] = args.memory
     results["history_source"] = config.get("history_source", "previous")
@@ -202,7 +242,9 @@ def main():
     results["budget_steps"] = config["steps"]
     results["budget_examples"] = config["steps"] * config["batch_size"]
     results["windows"] = len(data)
-    results["label_tolerance"] = None if args.no_labels else args.label_tolerance
+    results["label_tolerance"] = None if args.no_labels else tolerance
+    results["manifest"] = args.manifest
+    results["reference_focal"] = args.reference_focal
     results["max_depth_m"] = config.get("max_depth", 15.0)
     print(json.dumps(results, indent=2))
     if args.output:

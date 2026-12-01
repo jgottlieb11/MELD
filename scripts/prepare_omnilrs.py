@@ -12,22 +12,33 @@ def main(argv=None):
     parser.add_argument("source", type=Path, help="folder with meta.tar and s<seed>.tar shards")
     parser.add_argument("--work", required=True, type=Path, help="local folder for the extracted drives")
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--train", nargs="+", required=True, help="world ids, e.g. s000000_w0000")
+    parser.add_argument("--train", nargs="*", default=[], help="world ids, e.g. s000000_w0000")
     parser.add_argument("--val", nargs="*", default=[])
+    parser.add_argument("--test", nargs="*", default=[], help="reserved worlds, written to test.jsonl")
     parser.add_argument("--image-size", type=int, default=384)
     args = parser.parse_args(argv)
 
-    if set(args.train) & set(args.val):
-        raise SystemExit(f"worlds in both splits: {sorted(set(args.train) & set(args.val))}")
-    shared = {shard_of(w) for w in args.train} & {shard_of(w) for w in args.val}
-    if shared:
-        print(f"warning: train and val share seeds {sorted(shared)}; worlds of one seed may share generation settings")
+    worlds = {"train": args.train, "val": args.val, "test": args.test}
+    split_of = {}
+    for split, ids in worlds.items():
+        for world in ids:
+            if world in split_of:
+                raise SystemExit(f"{world} is in both {split_of[world]} and {split}")
+            split_of[world] = split
+    if not split_of:
+        raise SystemExit("no worlds given")
+    names = [split for split in worlds if worlds[split]]
+    for number, first in enumerate(names):
+        for second in names[number + 1:]:
+            shared = {shard_of(w) for w in worlds[first]} & {shard_of(w) for w in worlds[second]}
+            if shared:
+                print(f"warning: {first} and {second} share seeds {sorted(shared)}; worlds of one seed may share generation settings")
 
-    drives = extract_worlds(args.source, args.train + args.val, args.work)
+    drives = extract_worlds(args.source, list(split_of), args.work)
     root = Path.cwd()
     output = args.output.resolve()
-    splits = {"train": [], "val": []}
-    summary = {"train_worlds": args.train, "val_worlds": args.val, "drives": {}}
+    splits = {split: [] for split in worlds}
+    summary = {f"{split}_worlds": ids for split, ids in worlds.items()} | {"drives": {}}
     for name, folder in drives.items():
         entries = drive_entries(folder)
         pieces = split_at_jumps(entries)
@@ -45,7 +56,7 @@ def main(argv=None):
             "temporal_gaps": [list(gap) for gap in temporal_gaps(records)],
             "stats": meta.get("stats"),
         }
-        splits["train" if entries[0]["world"] in args.train else "val"].extend(records)
+        splits[split_of[entries[0]["world"]]].extend(records)
 
     output.mkdir(parents=True, exist_ok=True)
     for split, records in splits.items():
