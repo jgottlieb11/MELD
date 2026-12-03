@@ -26,13 +26,16 @@ class HistorySwap(nn.Module):
         self.lit_threshold = lit_threshold
 
     @torch.no_grad()
-    def forward(self, features, poses=None, intrinsics=None, rgb=None):
+    def forward(self, features, poses=None, intrinsics=None, rgb=None, history_depth=None, history_valid=None):
         batch, length = features.shape[:2]
         predicted = self.head(features.flatten(0, 1)).reshape(batch, length, self.head.image_size, self.head.image_size)
         current = predicted[:, -1]
         if length < 2:
             return current
         brightness = rgb.mean(dim=2)
+        if history_depth is not None:
+            predicted = torch.cat([history_depth, current.unsqueeze(1)], dim=1)
+            brightness = torch.cat([brightness[:, :-1] * history_valid, brightness[:, -1:]], dim=1)
         latest = reprojected_history(predicted, brightness, poses, intrinsics, self.lit_threshold)
         swap = torch.isfinite(latest) & (brightness[:, -1] < self.lit_threshold)
         return torch.where(swap, latest, current)

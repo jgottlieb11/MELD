@@ -18,11 +18,13 @@ from meld.models import build_model
 
 
 def predict(model, batch):
+    extra = {key: batch[key] for key in ("history_depth", "history_valid") if key in batch}
     return model(
         batch["features"],
         poses=batch["poses"],
         intrinsics=batch["intrinsics"],
         rgb=batch["rgb"],
+        **extra,
     )
 
 

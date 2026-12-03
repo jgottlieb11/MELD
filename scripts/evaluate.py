@@ -24,13 +24,15 @@ class MemoryControl(Dataset):
     """normal, shuffled (history from another terrain), shuffled_all (its poses too) or off.
     labels=True adds seen-before / never-seen labels for current shadow pixels."""
 
-    def __init__(self, data, mode="normal", labels=False, tolerance=0.05):
+    def __init__(self, data, mode="normal", labels=False, tolerance=0.05, pose_noise=(0.0, 0.0), true_history=False):
         if mode not in MEMORY_MODES:
             raise ValueError(mode)
         self.data = data
         self.mode = mode
         self.labels = labels
         self.tolerance = tolerance
+        self.pose_noise = pose_noise
+        self.true_history = true_history
 
     def __len__(self):
         return len(self.data)
@@ -54,11 +56,35 @@ class MemoryControl(Dataset):
             poses, intrinsics, sample["depth"], sample["valid"], sample["shadow"], self.tolerance,
         )
 
+    def add_noise(self, sample, index):
+        shift, angle = self.pose_noise
+        generator = torch.Generator().manual_seed(index)
+        poses = sample["poses"].clone()
+        for k in range(poses.shape[0] - 1):
+            direction = torch.randn(3, generator=generator)
+            poses[k, :3, 3] += shift * direction / direction.norm()
+            axis = torch.randn(3, generator=generator)
+            axis = axis / axis.norm()
+            cross = torch.tensor([[0, -axis[2], axis[1]], [axis[2], 0, -axis[0]], [-axis[1], axis[0], 0]])
+            theta = torch.deg2rad(torch.tensor(angle))
+            rotation = torch.eye(3) + torch.sin(theta) * cross + (1 - torch.cos(theta)) * cross @ cross
+            poses[k, :3, :3] = rotation @ poses[k, :3, :3]
+        sample["poses"] = poses
+
+    def add_true_history(self, sample, index):
+        maps = [self.data.depth_maps(item) for item in self.data.windows[index][:-1]]
+        sample["history_depth"] = torch.stack([m[0] for m in maps]).nan_to_num(0.0)
+        sample["history_valid"] = torch.stack([m[1] for m in maps]).float()
+
     def __getitem__(self, index):
         sample = self.data[index]
         sample["index"] = torch.tensor(index)
         if self.labels and len(self.data.windows[index]) > 1:
             self.add_labels(sample, index)
+        if self.true_history and len(self.data.windows[index]) > 1:
+            self.add_true_history(sample, index)
+        if any(self.pose_noise) and sample["poses"].shape[0] > 1:
+            self.add_noise(sample, index)
         if self.mode == "off" or sample["features"].shape[0] < 2:
             if self.mode == "off":
                 for key in ("features", "rgb", "poses", "intrinsics"):
@@ -115,7 +141,8 @@ def evaluate(model, loader, device, reference_focal=None):
     predictions by fx / reference_focal for cameras with a different field of view."""
     device = torch.device(device)
     windows_of = loader.dataset.data.windows
-    totals, per_terrain = {}, {}
+    stats = getattr(loader.dataset.data, "cross_light_stats", None)
+    totals, per_terrain, per_window = {}, {}, []
     occluded = 0
     model_seconds = 0.0
     windows = 0
@@ -143,7 +170,16 @@ def evaluate(model, loader, device, reference_focal=None):
                 masks["shadow_never"] = valid & dark & ~batch["seen"][b]
             p, t = pred[b], batch["depth"][b]
             scaled = p * (t[valid].median() / p[valid].median().clamp_min(1e-3))
-            terrain_totals = per_terrain.setdefault(terrain(windows_of[int(batch["index"][b])][-1]), {})
+            index = int(batch["index"][b])
+            terrain_totals = per_terrain.setdefault(terrain(windows_of[index][-1]), {})
+            record = {"index": index, "terrain": terrain(windows_of[index][-1])}
+            if stats:
+                record["history"], record["distance"], record["sun_change"], record["rise"] = stats[index]
+            relative = (p - t).abs() / t.clamp_min(1e-3)
+            for name in ("shadow", "shadow_seen", "shadow_never"):
+                if name in masks:
+                    record[name] = [relative[masks[name]].sum().item(), int(masks[name].sum())]
+            per_window.append(record)
             for name, mask in masks.items():
                 if not mask.any():
                     continue
@@ -161,6 +197,7 @@ def evaluate(model, loader, device, reference_focal=None):
         }
     results["model_ms_per_window"] = 1000 * model_seconds / max(windows, 1)
     results["per_terrain"] = per_terrain
+    results["per_window"] = per_window
     return results
 
 
@@ -210,6 +247,9 @@ def main():
     parser.add_argument("--history-from", help="take history_source, cross_light limits and label_tolerance from this config")
     parser.add_argument("--as-swap", action="store_true", help="score a Base checkpoint as the no-training history swap")
     parser.add_argument("--as-hybrid", action="store_true", help="MELD-G checkpoint plus Swap-in depth on dark pixels")
+    parser.add_argument("--true-history", action="store_true", help="Swap-in with the true history depth")
+    parser.add_argument("--pose-noise", type=float, nargs=2, default=(0.0, 0.0), metavar=("METERS", "DEGREES"))
+    parser.add_argument("--sun", choices=("higher", "lower"), help="only history with the sun higher / lower")
     parser.add_argument("--history", type=int, help="override the number of history frames (0 for single images)")
     parser.add_argument("--reference-focal", type=float,
                         help="fx of the training camera at the model resolution; rescales depth for other cameras")
@@ -220,21 +260,23 @@ def main():
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     config = dict(checkpoint["config"])
     tolerance = 0.05
-    if args.history_source:
-        config["history_source"] = args.history_source
     if args.history_from:
         other = yaml.safe_load(Path(args.history_from).read_text())
         for key in ("history", "history_spacing", "history_source", "cross_light"):
             if key in other:
                 config[key] = other[key]
         tolerance = other.get("label_tolerance", tolerance)
+    if args.history_source:
+        config["history_source"] = args.history_source
     if args.label_tolerance is not None:
         tolerance = args.label_tolerance
     if args.history is not None:
         config["history"] = args.history
         if args.history == 0:
             config["history_source"] = "previous"
-    if args.as_swap:
+    if args.sun:
+        config["cross_light"] = {**config.get("cross_light", {}), "sun": args.sun}
+    if args.as_swap or args.true_history:
         config["model"] = "swap"
     if args.as_hybrid:
         config["model"] = "meld_g_swap"
@@ -242,7 +284,8 @@ def main():
     model = build_model(config).to(device)
     model.load_state_dict(checkpoint["model"])
     model.eval()
-    data = MemoryControl(dataset(config, args.manifest), args.memory, labels=not args.no_labels, tolerance=tolerance)
+    data = MemoryControl(dataset(config, args.manifest), args.memory, labels=not args.no_labels, tolerance=tolerance,
+                         pose_noise=tuple(args.pose_noise), true_history=args.true_history)
     loader = DataLoader(data, batch_size=config["batch_size"], num_workers=config.get("num_workers", 2))
     results = evaluate(model, loader, device, args.reference_focal)
     results["model"] = config["model"]
@@ -260,6 +303,8 @@ def main():
     results["manifest"] = args.manifest
     results["reference_focal"] = args.reference_focal
     results["max_depth_m"] = config.get("max_depth", 15.0)
+    results["pose_noise"] = list(args.pose_noise)
+    results["sun"] = args.sun
     print(json.dumps(results, indent=2))
     if args.output:
         path = Path(args.output)
