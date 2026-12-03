@@ -6,6 +6,14 @@ MEAN = (0.485, 0.456, 0.406)
 STD = (0.229, 0.224, 0.225)
 
 
+def pick_device():
+    if torch.cuda.is_available():
+        return "cuda"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
 def load_encoder(device="cuda", checkpoint=CHECKPOINT, revision=REVISION):
     from transformers import AutoModel
 

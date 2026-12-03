@@ -1,0 +1,23 @@
+model: base
+channels: 768
+width: 256
+image_size: 384
+history: 8
+max_depth: 30.0
+batch_size: 16
+num_workers: 4
+steps: 4000
+learning_rate: 0.0001
+validate_every: 250
+patience: 8
+select: val_shadow_absrel
+seed: 42
+val_manifest: data/omnilrs_pilot/val.jsonl
+shadow_weight: 2.0
+augment:
+  p_dark: 0.5
+  p_blackout: 0.5
+  dark: [0.15, 0.6]
+  blackout: [0.0, 0.1]
+train_manifest: data/omnilrs_pilot/train.jsonl
+output_dir: outputs/phase1/base_pilot_aug

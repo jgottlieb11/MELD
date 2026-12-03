@@ -5,9 +5,21 @@ from meld.geometry import reproject_depth
 from .base import DepthHead
 
 
-class HistorySwap(nn.Module):
-    """No training: Base depth, with dark current pixels replaced by Base depth reprojected from lit history pixels."""
+@torch.no_grad()
+def reprojected_history(depths, brightness, poses, intrinsics, lit_threshold):
+    output = torch.full_like(depths[:, -1], float("inf"))
+    for b in range(depths.shape[0]):
+        frames = reproject_depth(
+            depths[b, :-1], brightness[b, :-1] >= lit_threshold,
+            poses[b, :-1], intrinsics[b, :-1], poses[b, -1], intrinsics[b, -1],
+        )
+        for frame in frames:
+            hit = torch.isfinite(frame)
+            output[b][hit] = frame[hit]
+    return output
 
+
+class HistorySwap(nn.Module):
     def __init__(self, channels=768, width=256, image_size=384, lit_threshold=0.1):
         super().__init__()
         self.head = DepthHead(channels, width, image_size)
@@ -21,16 +33,6 @@ class HistorySwap(nn.Module):
         if length < 2:
             return current
         brightness = rgb.mean(dim=2)
-        output = current.clone()
-        for b in range(batch):
-            reprojected = reproject_depth(
-                predicted[b, :-1], brightness[b, :-1] >= self.lit_threshold,
-                poses[b, :-1], intrinsics[b, :-1], poses[b, -1], intrinsics[b, -1],
-            )
-            latest = torch.full_like(current[b], float("inf"))
-            for frame in reprojected:
-                hit = torch.isfinite(frame)
-                latest[hit] = frame[hit]
-            swap = torch.isfinite(latest) & (brightness[b, -1] < self.lit_threshold)
-            output[b] = torch.where(swap, latest, current[b])
-        return output
+        latest = reprojected_history(predicted, brightness, poses, intrinsics, self.lit_threshold)
+        swap = torch.isfinite(latest) & (brightness[:, -1] < self.lit_threshold)
+        return torch.where(swap, latest, current)

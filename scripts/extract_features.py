@@ -8,7 +8,7 @@ from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
 from meld.data import image_tensor
-from meld.features import encode, load_encoder
+from meld.features import encode, load_encoder, pick_device
 
 
 class Frames(Dataset):
@@ -43,7 +43,7 @@ def main(argv=None):
     if not todo:
         return
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = pick_device()
     model = load_encoder(device)
     loader = DataLoader(Frames(todo, args.image_size), batch_size=args.batch_size, num_workers=args.workers)
     for rgb, indices in tqdm(loader):

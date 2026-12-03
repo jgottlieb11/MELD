@@ -7,11 +7,13 @@ import torch
 import yaml
 from torch.utils.data import DataLoader, Dataset
 
+from meld.data import image_tensor
+from meld.features import pick_device
 from meld.models import build_model
 from meld.visibility import visibility_labels
 from scripts.train import dataset, move, parameter_counts, predict
 
-MEMORY_MODES = ("normal", "shuffled", "off")
+MEMORY_MODES = ("normal", "shuffled", "shuffled_all", "off")
 
 
 def terrain(item):
@@ -19,8 +21,8 @@ def terrain(item):
 
 
 class MemoryControl(Dataset):
-    """normal, shuffled (history features from a window of another terrain) or off (current frame only).
-    With labels=True, also adds seen-before / never-seen labels for current shadow pixels from the true history."""
+    """normal, shuffled (history from another terrain), shuffled_all (its poses too) or off.
+    labels=True adds seen-before / never-seen labels for current shadow pixels."""
 
     def __init__(self, data, mode="normal", labels=False, tolerance=0.05):
         if mode not in MEMORY_MODES:
@@ -62,10 +64,19 @@ class MemoryControl(Dataset):
                 for key in ("features", "rgb", "poses", "intrinsics"):
                     sample[key] = sample[key][-1:]
             return sample
-        if self.mode == "shuffled":
+        if self.mode in ("shuffled", "shuffled_all"):
             window = self.data.windows[self.donor(index)]
             history = torch.stack([self.data.load_features(item["features"]) for item in window[:-1]])
             sample["features"] = torch.cat([history, sample["features"][-1:]])
+            if sample["rgb"].shape[0] > 1:
+                size = self.data.image_size
+                images = torch.stack([image_tensor(self.data.path(item["rgb"]), size) for item in window[:-1]])
+                sample["rgb"] = torch.cat([images, sample["rgb"][-1:]])
+            if self.mode == "shuffled_all" and len(window) == sample["poses"].shape[0]:
+                poses, intrinsics = self.data.cameras(window)
+                moved = sample["poses"][-1] @ torch.linalg.inv(poses[-1]) @ poses[:-1]
+                sample["poses"] = torch.cat([moved, sample["poses"][-1:]])
+                sample["intrinsics"] = torch.cat([intrinsics[:-1], sample["intrinsics"][-1:]])
         return sample
 
 
@@ -198,6 +209,7 @@ def main():
                         help="override which frames form the history (and so which current frames are scored)")
     parser.add_argument("--history-from", help="take history_source, cross_light limits and label_tolerance from this config")
     parser.add_argument("--as-swap", action="store_true", help="score a Base checkpoint as the no-training history swap")
+    parser.add_argument("--as-hybrid", action="store_true", help="MELD-G checkpoint plus Swap-in depth on dark pixels")
     parser.add_argument("--history", type=int, help="override the number of history frames (0 for single images)")
     parser.add_argument("--reference-focal", type=float,
                         help="fx of the training camera at the model resolution; rescales depth for other cameras")
@@ -224,7 +236,9 @@ def main():
             config["history_source"] = "previous"
     if args.as_swap:
         config["model"] = "swap"
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if args.as_hybrid:
+        config["model"] = "meld_g_swap"
+    device = torch.device(pick_device())
     model = build_model(config).to(device)
     model.load_state_dict(checkpoint["model"])
     model.eval()

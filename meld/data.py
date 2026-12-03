@@ -144,7 +144,7 @@ def cross_light_windows(entries, targets, history, max_distance=2.0, max_heading
         keep = np.flatnonzero(keep)
         if not len(keep):
             continue
-        nearest = keep[np.argsort(distance[keep])][:history][::-1]
+        nearest = keep[np.argsort(distance[keep], kind="stable")][:history][::-1]
         windows[(target["sequence_id"], target["frame_index"])] = [pool[i] for i in nearest] + [target]
         stats.append((len(nearest), float(np.median(distance[nearest])), float(np.median(sun_change[nearest])),
                       float(np.median(rise[nearest]))))

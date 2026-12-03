@@ -10,7 +10,9 @@ import yaml
 from torch.utils.data import DataLoader, Subset
 from tqdm import trange
 
+from meld.augment import darken, generator
 from meld.data import SequenceDataset
+from meld.features import encode, load_encoder, pick_device
 from meld.losses import silog
 from meld.models import build_model
 
@@ -31,7 +33,7 @@ def dataset(config, manifest):
         config["image_size"],
         max_depth=config.get("max_depth", 15.0),
         current_only=config["model"] == "base",
-        history_rgb=config["model"] in ("meld_g", "swap"),
+        history_rgb=config["model"] in ("meld_g", "meld_gd", "meld_g_swap", "swap"),
         spacing=config.get("history_spacing", 1),
         history_source=config.get("history_source", "previous"),
         cross_light=config.get("cross_light"),
@@ -54,15 +56,32 @@ def validate(model, loader, device, shadow_weight=1.0):
     model.eval()
     error = 0.0
     pixels = 0
+    totals = {name: [0.0, 0] for name in ("absrel", "shadow_absrel", "lit_absrel")}
     for batch in loader:
         batch = move(batch, device)
         prediction = predict(model, batch)
-        count = int(batch["valid"].sum().item())
+        valid, shadow, target = batch["valid"], batch["shadow"], batch["depth"]
+        count = int(valid.sum().item())
         if count:
-            error += silog(prediction, batch["depth"], batch["valid"], batch["shadow"], shadow_weight).item() * count
+            error += silog(prediction, target, valid, shadow, shadow_weight).item() * count
             pixels += count
+        relative = (prediction - target).abs() / target.clamp_min(1e-3)
+        for name, mask in (("absrel", valid), ("shadow_absrel", valid & shadow), ("lit_absrel", valid & ~shadow)):
+            totals[name][0] += relative[mask].sum().item()
+            totals[name][1] += int(mask.sum().item())
     model.train()
-    return error / max(pixels, 1)
+    scores = {"val_silog": error / max(pixels, 1)}
+    scores.update({f"val_{name}": total / max(count, 1) for name, (total, count) in totals.items()})
+    return scores
+
+
+def augment(encoder, batch, rng, options):
+    rgb, shadow, changed = darken(batch["rgb"][:, -1], batch["shadow"], rng, **options)
+    if changed.any():
+        features = batch["features"].clone()
+        features[changed.to(features.device), -1] = encode(encoder, rgb[changed.to(rgb.device)]).float()
+        batch = {**batch, "features": features}
+    return {**batch, "shadow": shadow}
 
 
 def main():
@@ -82,7 +101,7 @@ def main():
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device(pick_device())
 
     for key in ("train_manifest", "val_manifest"):
         if Path(config[key]).name == "test.jsonl":
@@ -110,6 +129,8 @@ def main():
 
     if config.get("freeze_head"):
         model.head.requires_grad_(False)
+    for name in config.get("freeze", []):
+        getattr(model, name).requires_grad_(False)
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=config["learning_rate"])
     output = Path(config["output_dir"]) / f"seed_{seed}"
@@ -119,12 +140,20 @@ def main():
     print("parameters", counts, flush=True)
     started = time.time()
     train_seconds = 0.0
-    best = float("inf")
+    select = config.get("select", "val_silog")
+    patience = config.get("patience")
+    best, best_step, waited = float("inf"), 0, 0
     if config.get("base_checkpoint"):
-        start = {"step": 0, "examples": 0, "val_silog": validate(model, val_loader, device, config.get("shadow_weight", 1.0))}
+        start = {"step": 0, "examples": 0, **validate(model, val_loader, device, config.get("shadow_weight", 1.0))}
         with (output / "history.jsonl").open("a") as handle:
             handle.write(json.dumps(start) + "\n")
         print(start, flush=True)
+        best = start[select]
+        checkpoint = {"model": model.state_dict(), "config": config, "step": 0, "seed": seed, "parameters": counts}
+        torch.save(checkpoint, output / "best.pt")
+    encoder, rng = None, generator(seed)
+    if config.get("augment"):
+        encoder = load_encoder(device)
     iterator = iter(train_loader)
 
     for step in trange(1, steps + 1, desc=config["model"]):
@@ -136,6 +165,8 @@ def main():
 
         tick = time.time()
         batch = move(batch, device)
+        if encoder is not None:
+            batch = augment(encoder, batch, rng, config["augment"])
         optimizer.zero_grad(set_to_none=True)
         prediction = predict(model, batch)
         loss = silog(prediction, batch["depth"], batch["valid"], batch["shadow"], config.get("shadow_weight", 1.0))
@@ -146,12 +177,12 @@ def main():
         train_seconds += time.time() - tick
 
         if step % config["validate_every"] == 0 or step == steps:
-            score = validate(model, val_loader, device, config.get("shadow_weight", 1.0))
+            scores = validate(model, val_loader, device, config.get("shadow_weight", 1.0))
             record = {
                 "step": step,
                 "examples": step * config["batch_size"],
                 "train_silog": loss.item(),
-                "val_silog": score,
+                **scores,
                 "elapsed_s": round(time.time() - started, 1),
                 "train_step_s": round(train_seconds / step, 4),
             }
@@ -159,10 +190,20 @@ def main():
                 handle.write(json.dumps(record) + "\n")
             checkpoint = {"model": model.state_dict(), "config": config, "step": step, "seed": seed, "parameters": counts}
             torch.save(checkpoint, output / "last.pt")
-            if score < best:
-                best = score
+            if scores[select] < best:
+                best, best_step, waited = scores[select], step, 0
                 torch.save(checkpoint, output / "best.pt")
+            else:
+                waited += 1
             print(record, flush=True)
+            if patience and waited >= patience:
+                print(f"no better {select} for {patience} validations, stopping", flush=True)
+                break
+
+    summary = {"select": select, "best": best, "best_step": best_step, "last_step": step,
+               "minutes": round((time.time() - started) / 60, 1)}
+    (output / "done.json").write_text(json.dumps(summary, indent=1))
+    print(summary, flush=True)
 
 
 if __name__ == "__main__":
