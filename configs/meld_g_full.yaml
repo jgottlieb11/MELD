@@ -1,0 +1,29 @@
+model: meld_g
+channels: 768
+width: 256
+image_size: 384
+history: 8
+lit_threshold: 0.1
+dark_only: true
+max_depth: 30.0
+shadow_weight: 1.0
+batch_size: 8
+num_workers: 4
+steps: 20000
+learning_rate: 0.0001
+validate_every: 500
+val_stride: 2
+patience: 8
+select: val_shadow_absrel
+freeze_head: true
+seed: 42
+base_checkpoint: outputs/phase4/base_full/seed_{seed}/best.pt
+train_manifest: data/omnilrs_full/train.jsonl
+val_manifest: data/omnilrs_pilot/val.jsonl
+output_dir: outputs/phase4/meld_g_full
+history_source: other_sun
+cross_light:
+  max_distance: 2.0
+  max_heading: 30.0
+  min_sun_change: 5.0
+  order: either
