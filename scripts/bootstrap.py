@@ -5,14 +5,29 @@ import json
 import numpy as np
 
 
-def load(patterns, cluster=False):
-    """Sum per-terrain totals over all JSONs (e.g. the seeds of one model). cluster: merge names before the first _."""
+GROUPS = ("overall", "shadow", "lit", "shadow_seen", "shadow_never", "overall_scaled", "shadow_scaled", "lit_scaled")
+
+
+def blocks(per_window, size):
+    units = {}
+    for window in per_window:
+        unit = units.setdefault(f"{window['terrain']}:{window['frame'][1] // size}", {})
+        for group in GROUPS:
+            if group in window:
+                total = unit.setdefault(group, {"relative": 0.0, "pixels": 0})
+                total["relative"] += window[group][0]
+                total["pixels"] += window[group][1]
+    return units
+
+
+def load(patterns, cluster=False, block=None):
     files = sorted({path for pattern in patterns for path in glob.glob(pattern)})
     if not files:
         raise SystemExit(f"no files match {patterns}")
     terrains = {}
     for path in files:
-        per_terrain = json.load(open(path)).get("per_terrain")
+        result = json.load(open(path))
+        per_terrain = blocks(result["per_window"], block) if block else result.get("per_terrain")
         if per_terrain is None:
             raise SystemExit(f"{path} has no per_terrain totals; re-run scripts.evaluate")
         for terrain, groups in per_terrain.items():
@@ -41,10 +56,11 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--output")
     parser.add_argument("--cluster", action="store_true", help="resample physical terrains (name before the first _), e.g. POLAR")
+    parser.add_argument("--block", type=int, help="resample blocks of this many consecutive frames instead of terrains")
     args = parser.parse_args(argv)
 
-    files_a, a = load(args.a, args.cluster)
-    files_b, b = load(args.b, args.cluster)
+    files_a, a = load(args.a, args.cluster, args.block)
+    files_b, b = load(args.b, args.cluster, args.block)
     names = sorted(set(a) & set(b))
     if set(a) ^ set(b):
         print(f"note: {len(set(a) ^ set(b))} terrains are only in one model and are skipped")
@@ -52,7 +68,7 @@ def main(argv=None):
     picks = rng.integers(0, len(names), size=(args.samples, len(names)))
     everything = np.arange(len(names))[None]
 
-    results = {"a": files_a, "b": files_b, "terrains": len(names), "samples": args.samples, "gain": {}}
+    results = {"a": files_a, "b": files_b, "units": len(names), "block": args.block, "samples": args.samples, "gain": {}}
     gains = {}
     for group in args.groups:
         ma, mb = matrix(a, names, group), matrix(b, names, group)

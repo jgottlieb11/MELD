@@ -21,8 +21,6 @@ def terrain(item):
 
 
 class MemoryControl(Dataset):
-    """normal, shuffled (history from another terrain), shuffled_all (its poses too) or off.
-    labels=True adds seen-before / never-seen labels for current shadow pixels."""
 
     def __init__(self, data, mode="normal", labels=False, tolerance=0.05, pose_noise=(0.0, 0.0), true_history=False):
         if mode not in MEMORY_MODES:
@@ -131,14 +129,11 @@ def summarize(total):
     }
 
 
-MIN_SCALE_PIXELS = 500  # skip median scaling on near-empty depth maps
+MIN_SCALE_PIXELS = 500
 
 
 @torch.no_grad()
 def evaluate(model, loader, device, reference_focal=None):
-    """Pixel-pooled metrics per subset, the same after per-image median scaling (*_scaled), and raw per-terrain
-    totals for bootstrap intervals. reference_focal (fx of the training camera at the model resolution) rescales
-    predictions by fx / reference_focal for cameras with a different field of view."""
     device = torch.device(device)
     windows_of = loader.dataset.data.windows
     stats = getattr(loader.dataset.data, "cross_light_stats", None)
@@ -172,13 +167,18 @@ def evaluate(model, loader, device, reference_focal=None):
             scaled = p * (t[valid].median() / p[valid].median().clamp_min(1e-3))
             index = int(batch["index"][b])
             terrain_totals = per_terrain.setdefault(terrain(windows_of[index][-1]), {})
-            record = {"index": index, "terrain": terrain(windows_of[index][-1])}
+            current = windows_of[index][-1]
+            record = {"index": index, "terrain": terrain(current), "frame": [current["sequence_id"], current["frame_index"]]}
             if stats:
                 record["history"], record["distance"], record["sun_change"], record["rise"] = stats[index]
             relative = (p - t).abs() / t.clamp_min(1e-3)
-            for name in ("shadow", "shadow_seen", "shadow_never"):
-                if name in masks:
-                    record[name] = [relative[masks[name]].sum().item(), int(masks[name].sum())]
+            for name, mask in masks.items():
+                record[name] = [relative[mask].sum().item(), int(mask.sum())]
+            if int(valid.sum()) >= MIN_SCALE_PIXELS:
+                record["scale"] = (p[valid].median() / t[valid].median()).item()
+                relative = (scaled - t).abs() / t.clamp_min(1e-3)
+                for name in SCALED:
+                    record[f"{name}_scaled"] = [relative[masks[name]].sum().item(), int(masks[name].sum())]
             per_window.append(record)
             for name, mask in masks.items():
                 if not mask.any():
@@ -199,6 +199,26 @@ def evaluate(model, loader, device, reference_focal=None):
     results["per_terrain"] = per_terrain
     results["per_window"] = per_window
     return results
+
+
+def load_model(path, kind=None, lit_threshold=None):
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    config = dict(checkpoint["config"])
+    if kind:
+        config["model"] = kind
+    if lit_threshold is not None:
+        config["lit_threshold"] = lit_threshold
+    model = build_model(config)
+    model.load_state_dict(checkpoint["model"])
+    return model.eval(), config, checkpoint
+
+
+def use_history(config, path):
+    other = yaml.safe_load(Path(path).read_text())
+    for key in ("history", "history_spacing", "history_source", "cross_light"):
+        if key in other:
+            config[key] = other[key]
+    return other.get("label_tolerance", 0.05)
 
 
 @torch.no_grad()
@@ -254,18 +274,13 @@ def main():
     parser.add_argument("--reference-focal", type=float,
                         help="fx of the training camera at the model resolution; rescales depth for other cameras")
     parser.add_argument("--no-labels", action="store_true", help="skip the seen-before / never-seen shadow labels")
+    parser.add_argument("--lit-threshold", type=float, help="override the darkness threshold of Swap-in and MELD-G")
     parser.add_argument("--label-tolerance", type=float,
                         help="relative depth agreement for a history point to count as the same surface")
     args = parser.parse_args()
-    checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-    config = dict(checkpoint["config"])
-    tolerance = 0.05
-    if args.history_from:
-        other = yaml.safe_load(Path(args.history_from).read_text())
-        for key in ("history", "history_spacing", "history_source", "cross_light"):
-            if key in other:
-                config[key] = other[key]
-        tolerance = other.get("label_tolerance", tolerance)
+    kind = "swap" if args.as_swap or args.true_history else "meld_g_swap" if args.as_hybrid else None
+    model, config, checkpoint = load_model(args.checkpoint, kind, args.lit_threshold)
+    tolerance = use_history(config, args.history_from) if args.history_from else 0.05
     if args.history_source:
         config["history_source"] = args.history_source
     if args.label_tolerance is not None:
@@ -276,14 +291,8 @@ def main():
             config["history_source"] = "previous"
     if args.sun:
         config["cross_light"] = {**config.get("cross_light", {}), "sun": args.sun}
-    if args.as_swap or args.true_history:
-        config["model"] = "swap"
-    if args.as_hybrid:
-        config["model"] = "meld_g_swap"
     device = torch.device(pick_device())
-    model = build_model(config).to(device)
-    model.load_state_dict(checkpoint["model"])
-    model.eval()
+    model = model.to(device)
     data = MemoryControl(dataset(config, args.manifest), args.memory, labels=not args.no_labels, tolerance=tolerance,
                          pose_noise=tuple(args.pose_noise), true_history=args.true_history)
     loader = DataLoader(data, batch_size=config["batch_size"], num_workers=config.get("num_workers", 2))
@@ -305,6 +314,7 @@ def main():
     results["max_depth_m"] = config.get("max_depth", 15.0)
     results["pose_noise"] = list(args.pose_noise)
     results["sun"] = args.sun
+    results["lit_threshold"] = config.get("lit_threshold")
     print(json.dumps(results, indent=2))
     if args.output:
         path = Path(args.output)

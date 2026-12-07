@@ -16,12 +16,19 @@ def main(argv=None):
     parser.add_argument("--output")
     parser.add_argument("--base-metrics", nargs="*", default=[], help="val_metrics*.json files of trained Base runs")
     parser.add_argument("--fit-batches", type=int)
+    parser.add_argument("--manifest", help="score this manifest instead of the config's validation set")
+    parser.add_argument("--history-from", help="take history_source and cross_light limits from this config")
     args = parser.parse_args(argv)
     config = yaml.safe_load(open(args.config))
     workers = config.get("num_workers", 2)
     size = config["image_size"]
     train = DataLoader(dataset(config, config["train_manifest"]), batch_size=config["batch_size"], shuffle=True, num_workers=workers)
-    val = DataLoader(MemoryControl(dataset(config, config["val_manifest"])), batch_size=config["batch_size"], num_workers=workers)
+    scored = dict(config)
+    if args.history_from:
+        other = yaml.safe_load(open(args.history_from))
+        scored.update({key: other[key] for key in ("history", "history_source", "cross_light") if key in other})
+    manifest = args.manifest or config["val_manifest"]
+    val = DataLoader(MemoryControl(dataset(scored, manifest)), batch_size=config["batch_size"], num_workers=workers)
     height, depth_map = fit(train, size, args.fit_batches)
     print(f"fitted camera height above ground: {height:.3f} m")
     results = {"camera_height_m": height}
