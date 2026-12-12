@@ -14,7 +14,9 @@ from meld.augment import darken, generator
 from meld.data import SequenceDataset
 from meld.features import encode, load_encoder, pick_device
 from meld.losses import silog
-from meld.models import build_model
+from meld.models import IMAGE_MODELS, build_model
+
+MEMORY_RGB = ("meld_g", "meld_gd", "meld_g_swap", "swap") + tuple(f"{name}_swap" for name in IMAGE_MODELS)
 
 
 def predict(model, batch):
@@ -29,23 +31,28 @@ def predict(model, batch):
 
 
 def dataset(config, manifest):
+    model = config["model"]
+    image = model.removesuffix("_swap") in IMAGE_MODELS
     return SequenceDataset(
         manifest,
         config["history"],
         config["image_size"],
         max_depth=config.get("max_depth", 15.0),
-        current_only=config["model"] == "base",
-        history_rgb=config["model"] in ("meld_g", "meld_gd", "meld_g_swap", "swap"),
+        current_only=model in ("base",) + IMAGE_MODELS,
+        history_rgb=model in MEMORY_RGB or config.get("lit_only", False),
         spacing=config.get("history_spacing", 1),
         history_source=config.get("history_source", "previous"),
         cross_light=config.get("cross_light"),
+        history_file=config.get("history_file"),
+        features_suffix=config.get("features_suffix"),
+        load_features=not image,
     )
 
 
 def parameter_counts(model):
     total = sum(p.numel() for p in model.parameters())
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    head = sum(p.numel() for p in model.head.parameters())
+    head = sum(p.numel() for p in model.head.parameters()) if hasattr(model, "head") else total
     return {"total": total, "trainable": trainable, "head": head, "memory": total - head}
 
 
@@ -54,7 +61,7 @@ def move(batch, device):
 
 
 @torch.no_grad()
-def validate(model, loader, device, shadow_weight=1.0):
+def validate(model, loader, device, shadow_weight=1.0, variance_weight=0.85):
     model.eval()
     error = 0.0
     pixels = 0
@@ -65,7 +72,7 @@ def validate(model, loader, device, shadow_weight=1.0):
         valid, shadow, target = batch["valid"], batch["shadow"], batch["depth"]
         count = int(valid.sum().item())
         if count:
-            error += silog(prediction, target, valid, shadow, shadow_weight).item() * count
+            error += silog(prediction, target, valid, shadow, shadow_weight, variance_weight).item() * count
             pixels += count
         relative = (prediction - target).abs() / target.clamp_min(1e-3)
         for name, mask in (("absrel", valid), ("shadow_absrel", valid & shadow), ("lit_absrel", valid & ~shadow)):
@@ -129,6 +136,7 @@ def main():
                 f"unexpected {result.unexpected_keys}"
             )
 
+    loss_weights = (config.get("shadow_weight", 1.0), config.get("silog_lambda", 0.85))
     if config.get("freeze_head"):
         model.head.requires_grad_(False)
     for name in config.get("freeze", []):
@@ -146,7 +154,7 @@ def main():
     patience = config.get("patience")
     best, best_step, waited = float("inf"), 0, 0
     if config.get("base_checkpoint"):
-        start = {"step": 0, "examples": 0, **validate(model, val_loader, device, config.get("shadow_weight", 1.0))}
+        start = {"step": 0, "examples": 0, **validate(model, val_loader, device, *loss_weights)}
         with (output / "history.jsonl").open("a") as handle:
             handle.write(json.dumps(start) + "\n")
         print(start, flush=True)
@@ -171,7 +179,7 @@ def main():
             batch = augment(encoder, batch, rng, config["augment"])
         optimizer.zero_grad(set_to_none=True)
         prediction = predict(model, batch)
-        loss = silog(prediction, batch["depth"], batch["valid"], batch["shadow"], config.get("shadow_weight", 1.0))
+        loss = silog(prediction, batch["depth"], batch["valid"], batch["shadow"], *loss_weights)
         loss.backward()
         optimizer.step()
         if device.type == "cuda":
@@ -179,7 +187,7 @@ def main():
         train_seconds += time.time() - tick
 
         if step % config["validate_every"] == 0 or step == steps:
-            scores = validate(model, val_loader, device, config.get("shadow_weight", 1.0))
+            scores = validate(model, val_loader, device, *loss_weights)
             record = {
                 "step": step,
                 "examples": step * config["batch_size"],

@@ -7,9 +7,9 @@ import torch
 import yaml
 from torch.utils.data import DataLoader, Dataset
 
-from meld.data import image_tensor
+from meld.data import depth_tensor, image_tensor
 from meld.features import pick_device
-from meld.models import build_model
+from meld.models import IMAGE_MODELS, build_model
 from meld.visibility import visibility_labels
 from scripts.train import dataset, move, parameter_counts, predict
 
@@ -22,7 +22,8 @@ def terrain(item):
 
 class MemoryControl(Dataset):
 
-    def __init__(self, data, mode="normal", labels=False, tolerance=0.05, pose_noise=(0.0, 0.0), true_history=False):
+    def __init__(self, data, mode="normal", labels=False, tolerance=0.05, pose_noise=(0.0, 0.0), true_history=False,
+                 variant=None):
         if mode not in MEMORY_MODES:
             raise ValueError(mode)
         self.data = data
@@ -31,6 +32,7 @@ class MemoryControl(Dataset):
         self.tolerance = tolerance
         self.pose_noise = pose_noise
         self.true_history = true_history
+        self.variant = variant
 
     def __len__(self):
         return len(self.data)
@@ -74,9 +76,22 @@ class MemoryControl(Dataset):
         sample["history_depth"] = torch.stack([m[0] for m in maps]).nan_to_num(0.0)
         sample["history_valid"] = torch.stack([m[1] for m in maps]).float()
 
+    def use_variant(self, sample, index):
+        item = self.data.windows[index][-1]
+        missing = [f"{self.variant}_{key}" for key in ("rgb", "features", "shadow") if f"{self.variant}_{key}" not in item]
+        if missing:
+            raise KeyError(f"{item['sequence_id']} frame {item['frame_index']} has no {missing}")
+        size = self.data.image_size
+        sample["rgb"][-1] = image_tensor(self.data.path(item[f"{self.variant}_rgb"]), size)
+        if self.data.with_features:
+            sample["features"][-1] = self.data.load_features(item[f"{self.variant}_features"])
+        sample["shadow"] = depth_tensor(self.data.path(item[f"{self.variant}_shadow"]), size) > 0
+
     def __getitem__(self, index):
         sample = self.data[index]
         sample["index"] = torch.tensor(index)
+        if self.variant:
+            self.use_variant(sample, index)
         if self.labels and len(self.data.windows[index]) > 1:
             self.add_labels(sample, index)
         if self.true_history and len(self.data.windows[index]) > 1:
@@ -267,7 +282,7 @@ def main():
     parser.add_argument("--history-from", help="take history_source, cross_light limits and label_tolerance from this config")
     parser.add_argument("--as-swap", action="store_true", help="score a Base checkpoint as the no-training history swap")
     parser.add_argument("--as-hybrid", action="store_true", help="MELD-G checkpoint plus Swap-in depth on dark pixels")
-    parser.add_argument("--true-history", action="store_true", help="Swap-in with the true history depth")
+    parser.add_argument("--true-history", action="store_true", help="use true history depth (a Base checkpoint is scored as Swap-in)")
     parser.add_argument("--pose-noise", type=float, nargs=2, default=(0.0, 0.0), metavar=("METERS", "DEGREES"))
     parser.add_argument("--sun", choices=("higher", "lower"), help="only history with the sun higher / lower")
     parser.add_argument("--history", type=int, help="override the number of history frames (0 for single images)")
@@ -277,8 +292,13 @@ def main():
     parser.add_argument("--lit-threshold", type=float, help="override the darkness threshold of Swap-in and MELD-G")
     parser.add_argument("--label-tolerance", type=float,
                         help="relative depth agreement for a history point to count as the same surface")
+    parser.add_argument("--current-variant", help="score the <name>_rgb/_features/_shadow version of each current frame")
+    parser.add_argument("--history-file", help="JSON list of current frames and their history frames")
     args = parser.parse_args()
-    kind = "swap" if args.as_swap or args.true_history else "meld_g_swap" if args.as_hybrid else None
+    trained = torch.load(args.checkpoint, map_location="cpu", weights_only=True)["config"]["model"]
+    kind = "meld_g_swap" if args.as_hybrid else None
+    if args.as_swap or (args.true_history and trained == "base"):
+        kind = f"{trained}_swap" if trained in IMAGE_MODELS else "swap"
     model, config, checkpoint = load_model(args.checkpoint, kind, args.lit_threshold)
     tolerance = use_history(config, args.history_from) if args.history_from else 0.05
     if args.history_source:
@@ -291,10 +311,12 @@ def main():
             config["history_source"] = "previous"
     if args.sun:
         config["cross_light"] = {**config.get("cross_light", {}), "sun": args.sun}
+    if args.history_file:
+        config["history_file"] = args.history_file
     device = torch.device(pick_device())
     model = model.to(device)
     data = MemoryControl(dataset(config, args.manifest), args.memory, labels=not args.no_labels, tolerance=tolerance,
-                         pose_noise=tuple(args.pose_noise), true_history=args.true_history)
+                         pose_noise=tuple(args.pose_noise), true_history=args.true_history, variant=args.current_variant)
     loader = DataLoader(data, batch_size=config["batch_size"], num_workers=config.get("num_workers", 2))
     results = evaluate(model, loader, device, args.reference_focal)
     results["model"] = config["model"]
@@ -315,6 +337,9 @@ def main():
     results["pose_noise"] = list(args.pose_noise)
     results["sun"] = args.sun
     results["lit_threshold"] = config.get("lit_threshold")
+    results["true_history"] = args.true_history
+    results["current_variant"] = args.current_variant
+    results["history_file"] = args.history_file
     print(json.dumps(results, indent=2))
     if args.output:
         path = Path(args.output)

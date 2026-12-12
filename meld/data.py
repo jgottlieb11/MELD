@@ -151,11 +151,33 @@ def cross_light_windows(entries, targets, history, max_distance=2.0, max_heading
     return windows, stats
 
 
+def window_stats(window):
+    *history, target = window
+    pose = np.asarray(target["pose"])
+    distance = [np.linalg.norm(np.asarray(e["pose"])[:3, 3] - pose[:3, 3]) for e in history]
+    if not all(e.get("sun") for e in window):
+        return len(history), float(np.median(distance)), 0.0, 0.0
+    sun = sun_vector(target["sun"])
+    change = [np.degrees(np.arccos(np.clip(sun_vector(e["sun"]) @ sun, -1, 1))) for e in history]
+    rise = [e["sun"]["elevation_deg"] - target["sun"]["elevation_deg"] for e in history]
+    return len(history), float(np.median(distance)), float(np.median(change)), float(np.median(rise))
+
+
+def read_history_file(path, entries, history):
+    lookup = {(e["sequence_id"], e["frame_index"]): e for e in entries}
+    windows = []
+    for record in json.loads(Path(path).read_text()):
+        frames = [lookup[tuple(key)] for key in record["history"]][-history:]
+        if frames:
+            windows.append([frames[0]] * (history - len(frames)) + frames + [lookup[tuple(record["current"])]])
+    return windows
+
+
 class SequenceDataset(Dataset):
 
     def __init__(
         self, manifest, history=8, image_size=384, max_depth=15.0, current_only=False, history_rgb=True, spacing=1,
-        history_source="previous", cross_light=None
+        history_source="previous", cross_light=None, history_file=None, features_suffix=None, load_features=True
     ):
         self.manifest = Path(manifest).resolve()
         self.current_only = current_only
@@ -163,6 +185,8 @@ class SequenceDataset(Dataset):
         self.root = Path.cwd()
         self.image_size = image_size
         self.max_depth = max_depth
+        self.features_suffix = features_suffix
+        self.with_features = load_features
         sequences = {}
 
         with self.manifest.open() as handle:
@@ -185,6 +209,13 @@ class SequenceDataset(Dataset):
                 if all(index in by_index for index in wanted):
                     self.windows.append([by_index[index] for index in wanted])
 
+        if history_file:
+            entries = [entry for items in sequences.values() for entry in items]
+            self.windows = read_history_file(history_file, entries, history)
+            self.cross_light_stats = [window_stats(window) for window in self.windows]
+            if not self.windows:
+                raise ValueError(f"No windows in {history_file}")
+            return
         if not self.windows and history_source == "previous":
             raise ValueError(f"No continuous windows found in {manifest}")
         if history_source == "other_sun":
@@ -207,6 +238,8 @@ class SequenceDataset(Dataset):
         return path if path.is_absolute() else self.root / path
 
     def load_features(self, path):
+        if self.features_suffix:
+            path = str(path).replace("_features.npy", self.features_suffix)
         path = self.path(path)
         if path.suffix == ".npy":
             value = torch.from_numpy(np.load(path))
@@ -246,7 +279,10 @@ class SequenceDataset(Dataset):
 
     def __getitem__(self, index):
         window = self.windows[index][-1:] if self.current_only else self.windows[index]
-        features = torch.stack([self.load_features(item["features"]) for item in window])
+        if self.with_features:
+            features = torch.stack([self.load_features(item["features"]) for item in window])
+        else:
+            features = torch.zeros(len(window), 1, 1)
         rgb_items = window if self.history_rgb else window[-1:]
         rgb = torch.stack([image_tensor(self.path(item["rgb"]), self.image_size) for item in rgb_items])
         poses, intrinsics = self.cameras(window)

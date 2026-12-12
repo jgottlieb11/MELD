@@ -86,12 +86,15 @@ The full write-up, with ablations, the feature-similarity analysis and qualitati
 | `meld/data.py` | Manifests, windows and cross-light history selection |
 | `meld/features.py` | Frozen V-JEPA encoder |
 | `meld/geometry.py` | Projection, reprojection and z-buffer |
-| `meld/models/` | Base, MELD-K, MELD-G, MELD-G+D, hybrid and Swap-in |
+| `meld/models/` | Base, MELD-K, MELD-G, MELD-G+D, hybrid, Swap-in, and the U-Net and ResNet-50 baselines |
 | `meld/visibility.py` | Seen-before and never-seen labels (evaluation only) |
 | `meld/augment.py` | Darkening augmentation for the augmented Base |
 | `meld/baselines.py`, `meld/zero_shot.py` | Mean depth, flat ground, Depth Anything V2, MoGe-2 and VGGT |
 | `meld/losses.py` | Scale-invariant log loss |
-| `scripts/` | Data preparation, feature caching, training, evaluation, bootstrap intervals, analysis and figures |
+| `scripts/` | Data preparation, feature caching (V-JEPA or DINOv2), training, evaluation, bootstrap intervals, analysis and figures |
+| `scripts/paste_error.py` | Wrong-paste rates with predicted or true history depth and pose noise |
+| `scripts/select_history.py` | Lit-frame bank history selection |
+| `scripts/synthetic_shadows.py` | Synthetic ridge shadows for Shoemaker |
 | `configs/` | Model configurations (`*_full.yaml` for the reported models) and `eval.yaml` for the evaluation windows and label tolerance |
 
 | Notebook | Contents |
@@ -105,6 +108,8 @@ The full write-up, with ablations, the feature-similarity analysis and qualitati
 | `08_phase4` | Training on all 225 terrains, 3 seeds |
 | `09_phase5` | Test evaluation on OmniLRS and the external sets, zero-shot baselines |
 | `10_phase6` | Gain analysis, feature similarity, focal length, cost and qualitative figures |
+| `11_followup_ablations` | Ablations, pasting error, lit-frame bank |
+| `12_followup_transfer` | Synthetic shadows on Shoemaker, encoder comparison |
 
 ## Setup
 
