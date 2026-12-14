@@ -1,0 +1,35 @@
+# MELD drive mode for OmniLRS. Copied to <OmniLRS>/cfg/mode/MELD_DRIVE.yaml by install_meld_drive.py.
+# `name: SDG` is on purpose: OmniLRS starts its SDG code path, and the `meld_drive` section below
+# switches that path to the MELD drive manager.
+name: SDG
+generation_settings:
+  num_images: 1                 # not used in drive mode
+  prim_path: Camera
+  camera_names: [camera_annotations]
+  camera_resolutions: [[512, 512]]
+  data_dir: data_meld
+  annotators_list: [["rgb", "depth"]]
+  image_formats: [png]
+  annot_formats: [json]
+  element_per_folder: 1000
+  save_intrinsics: True
+
+camera_settings:
+  camera_path: Camera/camera_annotations
+  focal_length: 1.93            # replaced per drive (field of view is sampled)
+  horizontal_aperture: 3.6
+  vertical_aperture: 3.6        # square pixels for a square image
+  fstop: 0.0
+  focus_distance: 10.0
+  clipping_range: ${as_tuple:0.01, 1000000.0}
+
+meld_drive:
+  world_start: 0                # keep 0 and change environment.seed to get new worlds
+  num_worlds: 1                 # worlds rendered by this process
+  max_frames: 0                 # 0 = no limit. Use 20 for the first test.
+  settle_steps: 2               # render steps after moving the camera, before recording
+  leg_settle_steps: 8           # extra steps after the sun moves
+  world_settle_steps: 20        # extra steps after a new terrain is built
+  exposure_scale: 1.0           # raise / lower if convert_drive.py reports images too dark / too bright
+  disable_auto_exposure: True
+  plan: {}                      # overrides for DriveConfig in meld_drive_plan.py, e.g. {frames_per_leg: 100}
