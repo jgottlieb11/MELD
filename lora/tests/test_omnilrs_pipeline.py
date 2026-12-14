@@ -22,7 +22,7 @@ import cv2
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "..", "omnilrs"))
+sys.path.insert(0, os.path.join(HERE, "..", "..", "omnilrs"))
 import convert_drive as cd  # noqa: E402
 import meld_drive_plan as mdp  # noqa: E402
 import verify_drive as vd  # noqa: E402

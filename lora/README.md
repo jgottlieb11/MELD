@@ -21,6 +21,6 @@ Rendered with OmniLRS:
 - 100,578 frames, 510 drives, 255 terrains (51 seeds x 5 worlds)
 - Each drive passes the same ground twice with the Sun moved
 - Each frame has: RGB image, depth, shadow mask, camera pose
-- Every drive was checked with `omnilrs/verify_drive.py`
+- Every drive was checked with `omnilrs/verify_drive.py` (top-level `omnilrs/` folder)
 
 The data is too large for GitHub and is not included.
