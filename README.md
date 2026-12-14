@@ -6,7 +6,7 @@ Memory-Enhanced Lunar Depth Estimation: depth from a rover camera, using memory 
 
 | Folder | What it is |
 |---|---|
-| `meld/`, `scripts/`, `configs/`, `notebooks/`, `tests/` | Depth head with memory (Base, MELD-K, MELD-G) trained on precomputed encoder features |
+| `meld/`, `scripts/`, `configs/`, `notebooks/`, `tests/` | First version of the memory models (Base, MELD-K, MELD-G). The full, current code is on the [`meld-dev`](https://github.com/jgottlieb11/MELD/tree/meld-dev) branch |
 | `lora/` | LoRA fine-tuning of V-JEPA 2.1 ViT-B with a DPT depth head, end to end from images |
 | `omnilrs/` | Scripts that render the lunar dataset in OmniLRS |
 
@@ -18,19 +18,14 @@ Note: there are two packages named `meld` (top level and `lora/meld/`). Run the 
 - A GPU for training (CUDA)
 - For the dataset only: [OmniLRS](https://github.com/AntoineRichard/OmniLRS) with NVIDIA Isaac Sim, on Linux with an RTX GPU
 
-## Memory head (top-level code)
+## Memory models (`meld-dev` branch)
+
+The full memory-model code (Base, MELD-K, MELD-G, MELD-G+D and baselines), with its own README and setup, is on the
+[`meld-dev`](https://github.com/jgottlieb11/MELD/tree/meld-dev) branch:
 
 ```bash
-pip install -e .            # torch, numpy, Pillow, PyYAML, tqdm
-python scripts/train.py --config configs/base.yaml
-python scripts/train.py --config configs/meld_k.yaml    # starts from the Base checkpoint
-python scripts/train.py --config configs/meld_g.yaml    # starts from the Base checkpoint
-python scripts/evaluate.py --checkpoint <checkpoint.pt> --manifest data/manifests/val.jsonl
+git clone -b meld-dev https://github.com/jgottlieb11/MELD.git
 ```
-
-Data is read from JSONL manifests (`data/manifests/train.jsonl`, `val.jsonl`). Each line is one frame with
-`sequence_id`, `frame_index`, `features` (precomputed encoder features), `rgb`, `depth`, `pose`, `intrinsics`,
-and optionally `shadow`.
 
 ## LoRA (`lora/`)
 
